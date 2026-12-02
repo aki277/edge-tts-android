@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class EdgeTtsService extends TextToSpeechService {
     private static final String TAG = "EdgeTtsService";
@@ -30,7 +30,7 @@ public final class EdgeTtsService extends TextToSpeechService {
         return sLastSynthesisError;
     }
 
-    private final AtomicReference<String> currentRequestId = new AtomicReference<>();
+    private final Set<String> activeRequestIds = ConcurrentHashMap.newKeySet();
 
     private VoiceRepository voiceRepository;
     private EngineSettings engineSettings;
@@ -59,12 +59,19 @@ public final class EdgeTtsService extends TextToSpeechService {
     protected String[] onGetLanguage() {
         try {
             List<VoiceInfo> voices = repository().loadVoices(false);
-            VoiceInfo voice = repository().findBestVoice(
+            Locale deviceLocale = Locale.getDefault();
+            VoiceInfo voice = VoiceRepository.selectVoiceForLanguage(
                     voices,
                     settings().getDefaultVoice(),
-                    Locale.getDefault().getISO3Language(),
-                    safeIso3Country(Locale.getDefault())
+                    safeIso3Language(deviceLocale),
+                    safeIso3Country(deviceLocale)
             );
+            if (voice == null) {
+                voice = repository().findByShortName(voices, settings().getDefaultVoice());
+            }
+            if (voice == null && !voices.isEmpty()) {
+                voice = voices.get(0);
+            }
             if (voice == null) {
                 return new String[] {"eng", "", ""};
             }
@@ -127,7 +134,9 @@ public final class EdgeTtsService extends TextToSpeechService {
     public String onGetDefaultVoiceNameFor(String lang, String country, String variant) {
         try {
             List<VoiceInfo> voices = repository().loadVoices(false);
-            VoiceInfo voice = repository().findBestVoice(
+            // Report the voice this engine would actually use for that language, and null when the
+            // language is unknown, so client apps never get a voice of a different language back.
+            VoiceInfo voice = VoiceRepository.selectVoiceForLanguage(
                     voices,
                     settings().getDefaultVoice(),
                     lang,
@@ -143,7 +152,7 @@ public final class EdgeTtsService extends TextToSpeechService {
     protected void onSynthesizeText(SynthesisRequest request, SynthesisCallback callback) {
         String requestId = UUID.randomUUID().toString();
         long requestStartMs = SystemClock.elapsedRealtime();
-        currentRequestId.set(requestId);
+        activeRequestIds.add(requestId);
         sLastSynthesisError = null;
         try {
             List<VoiceInfo> voices = repository().loadVoices(false);
@@ -256,16 +265,16 @@ public final class EdgeTtsService extends TextToSpeechService {
             callback.error(TextToSpeech.ERROR_NETWORK);
         } finally {
             EdgeTtsNative.stop(requestId);
-            currentRequestId.compareAndSet(requestId, null);
+            activeRequestIds.remove(requestId);
         }
     }
 
     @Override
     protected void onStop() {
-        String requestId = currentRequestId.getAndSet(null);
-        if (requestId != null) {
+        for (String requestId : new ArrayList<>(activeRequestIds)) {
             EdgeTtsNative.stop(requestId);
         }
+        activeRequestIds.clear();
     }
 
     private void logLatency(String message) {
@@ -279,19 +288,33 @@ public final class EdgeTtsService extends TextToSpeechService {
     }
 
     private String resolveVoiceName(SynthesisRequest request, List<VoiceInfo> voices) {
-        String configuredVoice = settings().getDefaultVoice();
-        if (configuredVoice != null && !configuredVoice.isEmpty()
-                && repository().findByShortName(voices, configuredVoice) != null) {
-            return configuredVoice;
-        }
+        // The voice a client app picked in its own settings always wins. The voice saved in this
+        // app is only a fallback for clients that do not ask for a voice.
         String requestedVoice = request.getVoiceName();
         if (requestedVoice != null && !requestedVoice.isEmpty()
                 && repository().findByShortName(voices, requestedVoice) != null) {
             return requestedVoice;
         }
-        VoiceInfo resolved = repository().findBestVoice(
+
+        // No voice given: use the voice this engine would report for the requested language.
+        VoiceInfo forLanguage = VoiceRepository.selectVoiceForLanguage(
                 voices,
                 settings().getDefaultVoice(),
+                request.getLanguage(),
+                request.getCountry()
+        );
+        if (forLanguage != null) {
+            return forLanguage.getShortName();
+        }
+
+        String configuredVoice = settings().getDefaultVoice();
+        if (configuredVoice != null && !configuredVoice.isEmpty()
+                && repository().findByShortName(voices, configuredVoice) != null) {
+            return configuredVoice;
+        }
+        VoiceInfo resolved = repository().findBestVoice(
+                voices,
+                null,
                 request.getLanguage(),
                 request.getCountry()
         );

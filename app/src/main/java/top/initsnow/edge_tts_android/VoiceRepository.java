@@ -136,6 +136,43 @@ public final class VoiceRepository {
         return voices.isEmpty() ? null : voices.get(0);
     }
 
+    /**
+     * Picks the voice to use for a language a client app asked for.
+     *
+     * <p>The preferred voice is only returned when it matches the requested language, so a voice
+     * saved in this app can never override the language another app asked for. Returns null when
+     * the engine has no voice for that language, or when no language was requested at all.
+     */
+    public static VoiceInfo selectVoiceForLanguage(
+            List<VoiceInfo> voices,
+            String preferredShortName,
+            String iso3Language,
+            String iso3Country
+    ) {
+        if (iso3Language == null || iso3Language.isEmpty()) {
+            return null;
+        }
+        if (preferredShortName != null && !preferredShortName.isEmpty()) {
+            for (VoiceInfo voice : voices) {
+                if (voice.getShortName().equals(preferredShortName)
+                        && voice.matchesIso3(iso3Language, iso3Country)) {
+                    return voice;
+                }
+            }
+        }
+        for (VoiceInfo voice : voices) {
+            if (voice.matchesIso3(iso3Language, iso3Country)) {
+                return voice;
+            }
+        }
+        for (VoiceInfo voice : voices) {
+            if (voice.matchesIso3Language(iso3Language)) {
+                return voice;
+            }
+        }
+        return null;
+    }
+
     public int getLanguageStatus(
             List<VoiceInfo> voices,
             String iso3Language,
